@@ -30,7 +30,8 @@ func getAnnotationByKey(raw []byte, key string) (string, error) {
 		return "", err
 	}
 
-	annotations, ok := metadata["metadata"].(map[string]interface{})["annotations"].(map[string]interface{})
+	objMeta, _ := metadata["metadata"].(map[string]interface{})
+	annotations, ok := objMeta["annotations"].(map[string]interface{})
 	if !ok {
 		klog.Infof("No annotations found in the object")
 		return "", nil
@@ -49,26 +50,28 @@ func verifyImageSignature(ctx context.Context, image string) error {
 		return nil
 	}
 
+	ref, err := name.ParseReference(image, name.StrictValidation)
+	if err != nil {
+		return fmt.Errorf("failed to parse image reference: %v", err)
+	}
+
 	pubKey, err := signature.LoadPublicKey(ctx, publicKeyPath)
 	if err != nil {
 		return fmt.Errorf("error loading public key: %v", err)
 	}
 
-	googleAuth, err := google.NewEnvAuthenticator(ctx)
-	if err != nil {
-		return err
-	}
-
 	opts := &cosign.CheckOpts{
-		RegistryClientOpts: []ociremote.Option{ociremote.WithRemoteOptions(remote.WithAuth(googleAuth))},
-		SigVerifier:        pubKey,
-		IgnoreTlog:         true,
+		RegistryClientOpts: []ociremote.Option{ociremote.WithRemoteOptions(
+			// google.Keychain only returns Google credentials for Google
+			// registries (gcr.io, *.pkg.dev). remote.WithAuth would attach the
+			// same token to requests for any host in the tenant-controlled
+			// image reference, leaking it.
+			remote.WithAuthFromKeychain(google.Keychain),
+		)},
+		SigVerifier: pubKey,
+		IgnoreTlog:  true,
 	}
 
-	ref, err := name.ParseReference(image)
-	if err != nil {
-		return fmt.Errorf("failed to parse image reference: %v", err)
-	}
 	_, _, err = cosign.VerifyImageSignatures(ctx, ref, opts)
 	if err != nil {
 		return fmt.Errorf("image verification failed for %s: %v", image, err)
@@ -93,11 +96,24 @@ func handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if admissionReview.Request == nil {
+		http.Error(w, "Missing admission request", http.StatusBadRequest)
+		return
+	}
 	response := &admissionv1.AdmissionResponse{
 		UID: admissionReview.Request.UID,
 	}
+	admissionReview.Response = response
+	defer func() {
+		if err := json.NewEncoder(w).Encode(admissionReview); err != nil {
+			klog.Errorf("Failed to encode admission response: %v", err)
+		}
+	}()
 
-	oldImage, err := getAnnotationByKey(admissionReview.Request.OldObject.Raw, imageToSync)
+	var oldImage string
+	if len(admissionReview.Request.OldObject.Raw) > 0 {
+		oldImage, err = getAnnotationByKey(admissionReview.Request.OldObject.Raw, imageToSync)
+	}
 	if err != nil {
 		klog.Errorf("Failed to extract old annotations: %v", err)
 		response.Result = &metav1.Status{
@@ -117,7 +133,10 @@ func handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if newImage != oldImage {
+	// Verify on CREATE as well as on UPDATE. Otherwise a tenant can create a
+	// RootSync/RepoSync with the annotation already set to an unsigned image,
+	// and later UPDATEs see an unchanged value and are allowed.
+	if newImage != "" && (admissionReview.Request.Operation == admissionv1.Create || newImage != oldImage) {
 		klog.Infof("Annotation %s changed from %s to %s", imageToSync, oldImage, newImage)
 		if err := verifyImageSignature(r.Context(), newImage); err != nil {
 			klog.Errorf("Image verification failed: %v", err)
@@ -131,11 +150,6 @@ func handleWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		response.Allowed = true
-	}
-
-	admissionReview.Response = response
-	if err := json.NewEncoder(w).Encode(admissionReview); err != nil {
-		klog.Errorf("Failed to encode admission response: %v", err)
 	}
 }
 
